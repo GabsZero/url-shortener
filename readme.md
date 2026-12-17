@@ -10,11 +10,15 @@ A URL shortener written in Go, built to practice scalability patterns: load bala
 ```mermaid
 flowchart LR
     client([Client]) --> nginx[nginx<br/>load balancer :9999]
-    nginx --> s1[server-1<br/>Go :8080]
-    nginx --> s2[server-2<br/>Go :8081]
-    s1 & s2 --> redis[(Redis<br/>cache)]
-    s1 & s2 -->|first char a-z, A-E| db1[(mysql-1<br/>shard 1)]
-    s1 & s2 -->|any other first char| db2[(mysql-2<br/>shard 2)]
+    subgraph app [Go app servers]
+        s1[server-1 :8080]
+        s2[server-2 :8081]
+    end
+    nginx --> s1
+    nginx --> s2
+    app --> redis[(Redis<br/>cache)]
+    app -->|first char a-z, A-E| db1[(mysql-1<br/>shard 1)]
+    app -->|any other first char| db2[(mysql-2<br/>shard 2)]
 ```
 
 - **Load balancing:** nginx spreads requests across two identical Go servers (round robin).
