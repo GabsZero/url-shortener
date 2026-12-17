@@ -2,6 +2,7 @@ package routes
 
 import (
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 
@@ -12,7 +13,7 @@ import (
 type Router struct {
 }
 
-func (r *Router) StartRoutes() {
+func (r *Router) Handler() http.Handler {
 	router := mux.NewRouter()
 
 	createShortUrlController := controllers.CreateShortUrlController{}
@@ -20,8 +21,13 @@ func (r *Router) StartRoutes() {
 	router.HandleFunc("/shorten-url", createShortUrlController.Execute).Methods("Post")
 	router.HandleFunc("/custom-short-url", createShortUrlController.CustomShortUrl).Methods("Post")
 	router.HandleFunc("/{short_url}", redirectController.Execute).Methods("Get")
+
+	return router
+}
+
+func (r *Router) StartRoutes() error {
 	port := os.Getenv("URL_SHORTENER_HOST_PORT")
 
-	fmt.Println("Listening request on port " + port)
-	http.ListenAndServe(fmt.Sprintf(":%s", port), router)
+	log.Println("Listening request on port " + port)
+	return http.ListenAndServe(fmt.Sprintf(":%s", port), r.Handler())
 }
