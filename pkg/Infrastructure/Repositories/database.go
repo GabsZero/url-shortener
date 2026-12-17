@@ -2,7 +2,9 @@ package repositories
 
 import (
 	"fmt"
+	"log"
 	"os"
+	"time"
 
 	models "github.com/gabszero/url-shortener/pkg/Infrastructure/Models"
 	"github.com/joho/godotenv"
@@ -25,38 +27,50 @@ func (r *Repository) GetRedisInstance() *redis.Client {
 	return redisInstance
 }
 
-func (r *Repository) StartDabase() {
-	err := godotenv.Load()
-	if err != nil {
-		panic("Error loading .env file")
+// UseConnections replaces the shard and cache connections. StartDatabase uses it,
+// and tests use it to plug in in-memory databases.
+func UseConnections(shards []*gorm.DB, cache *redis.Client) {
+	dbShards = shards
+	redisInstance = cache
+}
+
+func (r *Repository) StartDatabase() error {
+	// In Docker the variables come from env_file, so a missing .env is not an error.
+	if err := godotenv.Load(); err != nil {
+		log.Println("no .env file found, reading configuration from the environment")
 	}
 
-	count := 0
-	shards := []string{"1", "2"}
-
-	for _, shard := range shards {
-		connectionString := GetConnectionString(shard)
-		databaseConnection, err := gorm.Open(mysql.Open(connectionString), &gorm.Config{})
-
+	shards := []*gorm.DB{}
+	for _, shard := range []string{"1", "2"} {
+		databaseConnection, err := gorm.Open(mysql.Open(GetConnectionString(shard)), &gorm.Config{})
 		if err != nil {
-			panic(err)
+			return fmt.Errorf("shard %s: %w", shard, err)
 		}
 
-		databaseConnection.AutoMigrate(models.Url{})
-		dbShards = append(dbShards, databaseConnection)
-
-		count++
+		if err := databaseConnection.AutoMigrate(&models.Url{}); err != nil {
+			return fmt.Errorf("shard %s migration: %w", shard, err)
+		}
+		shards = append(shards, databaseConnection)
 	}
 
-	//initializing redis
-	ri := redis.NewClient(&redis.Options{
-		Addr:     "cache:6379",
-		Password: "eYVX7EwVmmxKPCDmwMtyKVge8oLd2t81",
+	redisAddr := os.Getenv("REDIS_ADDR")
+	if redisAddr == "" {
+		redisAddr = "cache:6379"
+	}
+
+	cache := redis.NewClient(&redis.Options{
+		Addr:     redisAddr,
+		Password: os.Getenv("REDIS_PASSWORD"),
 		DB:       0, // use default DB
+		// Fail fast so requests fall back to the database when Redis is down.
+		DialTimeout:  500 * time.Millisecond,
+		ReadTimeout:  500 * time.Millisecond,
+		WriteTimeout: 500 * time.Millisecond,
+		MaxRetries:   1,
 	})
 
-	redisInstance = ri
-
+	UseConnections(shards, cache)
+	return nil
 }
 
 func GetConnectionString(shard string) string {
@@ -65,6 +79,5 @@ func GetConnectionString(shard string) string {
 	password := os.Getenv("URL_SHORTENER_DATABASE_PASSWORD_" + shard)
 	database := os.Getenv("URL_SHORTENER_DATABASE_DATABASE_" + shard)
 	port := os.Getenv("URL_SHORTENER_DATABASE_PORT_" + shard)
-	// connectionString := "root:mysqlpw@tcp(127.0.0.1:3306)/url_shortener?charset=utf8mb4&parseTime=True&loc=Local"
 	return fmt.Sprintf("%s:%s@tcp(%s:%s)/%s?charset=utf8mb4&parseTime=True&loc=Local", user, password, host, port, database)
 }

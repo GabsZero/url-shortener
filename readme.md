@@ -1,65 +1,102 @@
-# Url Shortener
+# URL Shortener
 
-![GitHub repo size](https://img.shields.io/github/repo-size/gabszero/url-shortener?style=for-the-badge)
-![GitHub language count](https://img.shields.io/sourceforge/languages/url-shortener?logo=go&style=for-the-badge)
+![CI](https://github.com/GabsZero/url-shortener/actions/workflows/ci.yml/badge.svg)
+![Go](https://img.shields.io/github/go-mod/go-version/GabsZero/url-shortener)
 
+A URL shortener written in Go, built to practice scalability patterns: load balancing across app instances, Redis caching, and application-level sharding across two MySQL databases.
 
-> A small url shortener project, written in Go, that act as a solid foundation to apply scalability concepts.
+## Architecture
 
-### Features and planned features
-
-This project is currently under development, but I do not expect to launch it in production in the future. This is somekind of a toy project to learn concepts, and thats all. With that said, here are the main functionalities available:
-
-- [x] Endpoint to shorten an url with a random string
-- [x] Endpoint to redirect to the destiny url
-- [x] Endpoint to shorten an url with a custom string defined by the user
-- [x] Load balancer with default round robin algorithm to distribute requests
-- [x] Cache results of redirect for better performance using redis
-- [x] Simulating shards with application level logic to distribute data
-- [ ] Refactor to look more like a Go project
-- [ ] Tests
-- [ ] More to come? Who knows
-
-## 💻 Requirements
-
-This project was designed to run in parallel to a database container, you could add database services inside the project and run everything together, tho. It was just a personal choice.
-
-Here is a suggestion to start a mysql database container with shards in mind:
-```
-# ...docker compose omitted here
-mysql1:
-    container_name: mysql-1
-    image: mysql:5.7
-    environment:
-      - MYSQL_ROOT_PASSWORD=mysqlpw
-    ports:
-      - 3306:3306
-    volumes:
-      - ./data:/var/lib/mysql1
-    networks: 
-      - yourNetwork
-
-mysql2:
-    container_name: mysql-2
-    image: mysql:5.7
-    environment:
-      - MYSQL_ROOT_PASSWORD=mysqlpw
-    ports:
-      - 3318:3306
-    volumes:
-      - ./data:/var/lib/mysql2
-    networks: 
-      - yourNetwork
+```mermaid
+flowchart LR
+    client([Client]) --> nginx[nginx<br/>load balancer :9999]
+    nginx --> s1[server-1<br/>Go :8080]
+    nginx --> s2[server-2<br/>Go :8081]
+    s1 & s2 --> redis[(Redis<br/>cache)]
+    s1 & s2 -->|first char a-z, A-E| db1[(mysql-1<br/>shard 1)]
+    s1 & s2 -->|any other first char| db2[(mysql-2<br/>shard 2)]
 ```
 
-- You will need docker and docker compose installed in your machine
-- You should have no problem even if you
+- **Load balancing:** nginx spreads requests across two identical Go servers (round robin).
+- **Sharding:** the first character of the short code decides which MySQL database stores the URL. Codes starting with `a`–`z` or `A`–`E` go to shard 1; everything else goes to shard 2.
+- **Caching:** redirects are served from Redis when possible. On a miss, the server reads the right shard and caches the result until the link expires (at most 24 hours). If Redis is down, redirects keep working from the database.
+- **Short codes are case sensitive:** `aBc1234` and `abc1234` are different links (binary collation, unique index).
 
-## 🚀 Installation
+## Running it
 
-If you have a separate container for database, you should start it now.
-After that, Just run `docker compose up` inside the root folder and you should be good to go
+Requirements: Docker with Docker Compose.
 
-## ☕ Usage
-You will find the file `endpoints.json` in the root folder, which holds all information you need to make requests. It was generated from insomnia, but it's possible to import in postman as well.
+```bash
+cp .env.example .env
+# Replace every "change-me" in .env, for example with: openssl rand -hex 24
+docker compose up --build
+```
 
+This starts nginx, both app servers, Redis and both MySQL shards. The API is available at `http://localhost:9999`. The first start takes a little longer while MySQL initializes.
+
+## API
+
+### Shorten a URL with a random code
+
+```bash
+curl -X POST localhost:9999/shorten-url -d long_url=https://go.dev
+```
+
+```json
+{"success": true, "message": "Success!", "data": {"short_url": "3zAWvgw"}}
+```
+
+### Shorten a URL with a custom code
+
+Custom codes have 8 to 64 characters: letters, numbers, `-` or `_`.
+
+```bash
+curl -X POST localhost:9999/custom-short-url -d long_url=https://go.dev -d custom_url=go-website
+```
+
+Returns `201` on success, `400` for an invalid URL or code, and `409` if the code is taken.
+
+### Follow a short URL
+
+```bash
+curl -i localhost:9999/3zAWvgw
+```
+
+Redirects (`303`) to the original URL, or returns `404` if the code does not exist or has expired.
+
+Only `http` and `https` URLs are accepted. An [Insomnia](https://insomnia.rest/) collection with every request is in [`endpoints.json`](endpoints.json); it can also be imported into Postman.
+
+## Tests
+
+```bash
+go test ./...
+```
+
+The tests cover shard selection, random code generation, and the HTTP handlers (create, redirect from the database and from the cache, expired links, Redis outages), using an in-memory SQLite database and [miniredis](https://github.com/alicebob/miniredis). No Docker needed.
+
+## Project layout
+
+```
+main.go                       entry point
+nginx/nginx.conf              load balancer config
+pkg/Application/Routes        HTTP routes
+pkg/Application/Controllers   request handlers
+pkg/Services                  sharding and short code generation
+pkg/Infrastructure            models and database/cache connections
+```
+
+## Roadmap
+
+- [x] Shorten a URL with a random code
+- [x] Shorten a URL with a custom code
+- [x] Redirect to the original URL
+- [x] Load balancing with nginx
+- [x] Redis cache for redirects
+- [x] Application-level sharding
+- [x] Tests and CI
+- [ ] Restructure into a more idiomatic Go layout (`cmd/`, `internal/`)
+- [ ] Configurable link expiration
+
+## License
+
+[MIT](LICENSE)
