@@ -1,60 +1,83 @@
-version: '3.9'
+x-server: &server
+  build: .
+  restart: unless-stopped
+  env_file: .env
+  depends_on:
+    mysql-1:
+      condition: service_healthy
+    mysql-2:
+      condition: service_healthy
+    cache:
+      condition: service_healthy
+
+x-mysql: &mysql
+  image: mysql:8.4
+  restart: unless-stopped
+  healthcheck:
+    test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p\"$$MYSQL_ROOT_PASSWORD\" --silent"]
+    interval: 5s
+    timeout: 5s
+    retries: 30
+
 services:
   server-1:
+    <<: *server
     container_name: url-shortener-1
-    restart: always
     environment:
-      - URL_SHORTENER_HOST_PORT=8080
-    networks:
-      - database_masterNetwork
-    build:
-      dockerfile: Dockerfile
-      context: .
-      target: dev
-    volumes:
-      - .:/opt/app/api
-    # ports:
-    #   - "8080:8080"
-    # expose:
-    #   - 8080
+      URL_SHORTENER_HOST_PORT: 8080
 
   server-2:
+    <<: *server
     container_name: url-shortener-2
-    restart: always
     environment:
-      - URL_SHORTENER_HOST_PORT=8081
-    networks:
-      - database_masterNetwork
-    build:
-      dockerfile: Dockerfile
-      context: .
-      target: dev
+      URL_SHORTENER_HOST_PORT: 8081
+
+  mysql-1:
+    <<: *mysql
+    container_name: mysql-1
+    environment:
+      MYSQL_ROOT_PASSWORD: ${URL_SHORTENER_DATABASE_PASSWORD_1:?set it in .env}
+      MYSQL_DATABASE: ${URL_SHORTENER_DATABASE_DATABASE_1:?set it in .env}
     volumes:
-      - .:/opt/app/api
+      - mysql-1-data:/var/lib/mysql
+
+  mysql-2:
+    <<: *mysql
+    container_name: mysql-2
+    environment:
+      MYSQL_ROOT_PASSWORD: ${URL_SHORTENER_DATABASE_PASSWORD_2:?set it in .env}
+      MYSQL_DATABASE: ${URL_SHORTENER_DATABASE_DATABASE_2:?set it in .env}
+    volumes:
+      - mysql-2-data:/var/lib/mysql
 
   cache:
     container_name: cache
-    image: redis:latest
-    restart: always
-    networks:
-      - database_masterNetwork
-    ports:
-      - '6379:6379'
-    command: redis-server --save 20 1 --loglevel warning --requirepass eYVX7EwVmmxKPCDmwMtyKVge8oLd2t81
-    volumes: 
-      - ./cache:/data
+    image: redis:7
+    restart: unless-stopped
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?set it in .env}
+    command: ["sh", "-c", "exec redis-server --save 20 1 --loglevel warning --requirepass \"$$REDIS_PASSWORD\""]
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli --no-auth-warning -a \"$$REDIS_PASSWORD\" ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    volumes:
+      - cache-data:/data
 
   nginx:
-    image: nginx
+    image: nginx:1.27
     container_name: load-balance
-    restart: always
+    restart: unless-stopped
     volumes:
-    - ./nginx/nginx.conf:/etc/nginx/nginx.conf
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
     ports:
-    - "9999:9999"
-    networks:
-      - database_masterNetwork
+      - "9999:9999"
+    depends_on:
+      - server-1
+      - server-2
 
-networks:
-  database_masterNetwork:
-    external: true
+volumes:
+  mysql-1-data:
+  mysql-2-data:
+  cache-data:

@@ -1,6 +1,7 @@
 package controllers
 
 import (
+	"errors"
 	"log"
 	"net/http"
 	"time"
@@ -9,49 +10,65 @@ import (
 	repositories "github.com/gabszero/url-shortener/pkg/Infrastructure/Repositories"
 	services "github.com/gabszero/url-shortener/pkg/Services"
 	"github.com/gorilla/mux"
+	"github.com/redis/go-redis/v9"
 )
+
+// maxCacheTTL caps how long a url stays in Redis, so rarely used links leave the cache.
+const maxCacheTTL = 24 * time.Hour
 
 type RedirectShortUrlToLongUrlController struct {
 	urlService services.UrlService
 }
 
+// cacheTTL keeps an entry no longer than the url itself is valid.
+func cacheTTL(expireDate time.Time) time.Duration {
+	return min(time.Until(expireDate), maxCacheTTL)
+}
+
 func (controller *RedirectShortUrlToLongUrlController) Execute(w http.ResponseWriter, req *http.Request) {
-	urlParameters := mux.Vars(req)
+	shortUrl := mux.Vars(req)["short_url"]
+	ctx := req.Context()
 
 	mainRepo := repositories.Repository{}
-	shard := controller.urlService.GetShard(string(urlParameters["short_url"][0]))
-	db := mainRepo.GetDbInstance(shard)
-	redisInstance := mainRepo.GetRedisInstance()
+	cache := mainRepo.GetRedisInstance()
 
-	url := models.Url{}
-	long_url, noValueFoundError := redisInstance.Get(req.Context(), urlParameters["short_url"]).Result()
-
-	if noValueFoundError != nil {
-		long_url = ""
-	}
-
-	if long_url != "" {
+	long_url, cacheErr := cache.Get(ctx, shortUrl).Result()
+	if cacheErr == nil && long_url != "" {
 		log.Println("Found url in cache")
 		http.Redirect(w, req, long_url, http.StatusSeeOther)
 		return
 	}
+	if cacheErr != nil && !errors.Is(cacheErr, redis.Nil) {
+		// Redis is down or slow: the database is still the source of truth.
+		log.Printf("cache lookup failed, falling back to the database: %v", cacheErr)
+	}
 
-	result := db.First(&url, "short_url = ? and expire_date > ?", urlParameters["short_url"], time.Now())
+	db := mainRepo.GetDbInstance(controller.urlService.GetShard(shortUrl[:1]))
 
-	if result.RowsAffected == 0 {
-		w.WriteHeader(http.StatusNotFound)
-
-		w.Write(response(false, "Url not found", nil))
+	url := models.Url{}
+	result := db.Where("short_url = ? AND expire_date > ?", shortUrl, time.Now()).Limit(1).Find(&url)
+	if result.Error != nil {
+		log.Println(result.Error)
+		writeJSON(w, http.StatusInternalServerError, false, "Something went wrong", nil)
 		return
 	}
 
-	err := redisInstance.Set(req.Context(), url.Short_url, url.Long_url, 0).Err()
-	if err != nil {
-		panic(err)
+	if result.RowsAffected == 0 {
+		writeJSON(w, http.StatusNotFound, false, "Url not found", nil)
+		return
 	}
 
-	url.Is_used = true
-	db.Save(url)
+	if ttl := cacheTTL(url.Expire_date); ttl > 0 {
+		if err := cache.Set(ctx, url.Short_url, url.Long_url, ttl).Err(); err != nil {
+			log.Printf("could not cache url: %v", err)
+		}
+	}
+
+	if !url.Is_used {
+		if err := db.Model(&url).Update("is_used", true).Error; err != nil {
+			log.Printf("could not mark url as used: %v", err)
+		}
+	}
 
 	http.Redirect(w, req, url.Long_url, http.StatusSeeOther)
 }
